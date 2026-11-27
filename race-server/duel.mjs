@@ -24,6 +24,12 @@ const BANK = req('../shared/duel-bank.json');                        // { id: [i
 
 export const DUEL_DEFAULTS = {
   questions: 10, answerMs: 15000, minAnswerMs: 5000, maxAnswerMs: 30000, revealMs: 2400, startMs: 3200, graceMs: 15000, botOfferMs: 25000, waitMaxMs: 180000, tickMs: 1000,
+  // Opponent backfill: a player who has searched botAutoMs (+ up to botJitterMs) with nobody to pair with is given a computer opponent that looks like any other player
+  // (an ordinary name, a level and rating close to theirs) and the duel counts like a normal one (score, coins, XP, rating at botKMult of the usual weight). 0 = off (the old "practise against a bot" offer comes back).
+  botBackfill: 1, botAutoMs: 30000, botJitterMs: 2000, botRematchMs: [2000, 6000], botRematchDeclineP: 0.2,
+  // How hard the backfill opponent plays: it follows the HUMAN's level (1 .. botMaxLevel): from botAccMin right answers at level 1 to botAccMax at botMaxLevel,
+  // taking botSlow of the timer on average at level 1 down to botFast at botMaxLevel.
+  botMaxLevel: 40, botAccMin: 0.5, botAccMax: 0.92, botSlow: 0.55, botFast: 0.25,
   minEffMs: 350,              // a human cannot read and answer faster than this: faster answers count as this (stops scripts from always getting the full speed bonus)
   slackMs: 400,               // an answer that arrives this much after the timer is still accepted (network delay); the points use the corrected time
   defaultLatMs: 60, maxLatMs: 250, maxMatches: 400, maxQueue: 2000, rematchBlockMs: 120000, rematchWaitMs: 8000, lastEndKeepMs: 15 * 60 * 1000,
@@ -34,6 +40,26 @@ export const DUEL_MSGS = new Set(['dqueue', 'dcancel', 'dbot', 'dseen', 'dans', 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const BOT_NAMES = ['Sipho', 'Thandi', 'Lerato', 'Kagiso', 'Naledi', 'Themba', 'Zinhle', 'Pieter', 'Aisha', 'Bongani', 'Refilwe', 'Johan', 'Ayanda', 'Tumi'];
 const clampN = (v, a, b) => Math.max(a, Math.min(b, v));
+/* Names for the backfill opponent: they follow the same rules as a real display name (3-20 letters, numbers, space, dot, dash, underscore) and the usual shapes players pick. */
+const FIRST_NAMES = ['Sipho', 'Thandi', 'Lerato', 'Kagiso', 'Naledi', 'Themba', 'Zinhle', 'Pieter', 'Aisha', 'Bongani', 'Refilwe', 'Johan', 'Ayanda', 'Tumi', 'Lwazi', 'Nomsa', 'Sizwe', 'Palesa', 'Thabo', 'Mpho', 'Anele',
+  'Karabo', 'Zanele', 'Tshepo', 'Neo', 'Amahle', 'Siya', 'Lindiwe', 'Reshmi', 'Yusuf', 'Priya', 'Kyle', 'Chantel', 'Devon', 'Imraan', 'Fatima', 'Ruan', 'Marelize', 'Jaden', 'Aphiwe', 'Lebo', 'Nandi', 'Dineo', 'Khaya',
+  'Ntando', 'Tasneem', 'Wayne', 'Megan', 'Ashraf', 'Zodwa', 'Naseem', 'Liam', 'Kabelo', 'Busisiwe', 'Riaan', 'Shaun', 'Nikita', 'Sandile', 'Precious', 'Mohammed'];
+const NAME_OK = /^[A-Za-z0-9 ._-]{3,20}$/;
+export function botName() {
+  const f = FIRST_NAMES[randomInt(FIRST_NAMES.length)], init = String.fromCharCode(65 + randomInt(26)), d2 = String(randomInt(100)).padStart(2, '0'), pick = randomInt(100);
+  const n = pick < 35 ? f : pick < 55 ? f + d2 : pick < 70 ? f + '_' + init : pick < 80 ? f.toLowerCase() + '.' + init.toLowerCase() : pick < 90 ? f.toLowerCase() + '_' + d2 : 'its' + f;
+  return NAME_OK.test(n) ? n : f;
+}
+/* How hard the computer opponent plays, from the HUMAN's level: the chance of a right answer and the typical time to answer (ms) both improve with level. */
+export function botSkill(level, answerMs, cfg = DUEL_DEFAULTS) {
+  const top = Math.max(2, cfg.botMaxLevel), f = clampN(((level | 0) || 1) - 1, 0, top - 1) / (top - 1);
+  return { f, acc: cfg.botAccMin + (cfg.botAccMax - cfg.botAccMin) * f, mean: answerMs * (cfg.botSlow - (cfg.botSlow - cfg.botFast) * f) };
+}
+/* one answer of the computer opponent: is it right, and after how many ms (a spread around its typical time; unsure answers take a little longer; never instant, never at the very last second) */
+export function botAnswer(skill, answerMs, matchAcc = skill.acc) {
+  const ok = Math.random() < matchAcc, t = skill.mean * (0.4 + 0.8 * Math.random() + 0.4 * Math.random()) * (ok ? 1 : 1.15);
+  return { ok, ms: Math.round(clampN(t, 1200, Math.max(1300, answerMs - 1200))) };
+}
 
 const shuffle = (a) => { for (let i = a.length - 1; i > 0; i--) { const j = randomInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; } return a; };
 const IDS_BY_CAT = (() => { const m = {}; for (const [id, v] of Object.entries(BANK)) (m[v[2]] ||= []).push(id); return m; })();
@@ -68,11 +94,12 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
   const lastEnd = new Map();                                          // userId -> { at, msg, sent }: the last result, kept for a while for a player who was away when the duel ended
   const timers = new Set();
   const tm = (ms, fn) => { const t = later(ms, () => { timers.delete(t); fn(); }); timers.add(t); return t; };
-  const stats = { matches: 0, finished: 0, forfeits: 0, practice: 0, voided: 0, commitFailures: 0, queued: 0, friendly: 0, rematches: 0 };
+  const stats = { matches: 0, finished: 0, forfeits: 0, practice: 0, voided: 0, commitFailures: 0, queued: 0, friendly: 0, rematches: 0, backfilled: 0 };
   let tick = null;
 
   const sendTo = (p, o) => { if (!p.bot && p.connected && p.conn) out(p.conn, o); };
-  const pub = (p) => ({ id: p.bot ? 'bot' : p.userId, name: p.name, level: p.level, rating: p.rating, bot: p.bot ? 1 : 0 });
+  /* what the other side is told about a player. A backfill opponent ("hidden") is sent like any other player: its own random id, bot flag off. Only the honest practice bot says it is one. */
+  const pub = (p) => ({ id: p.bot && !p.hidden ? 'bot' : p.userId, name: p.name, level: p.level, rating: p.rating, bot: p.bot && !p.hidden ? 1 : 0 });
 
   class Match {
     constructor(a, b, qn, ms, practice, friendly) {
@@ -89,7 +116,7 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
       stats.matches++; if (this.practice) stats.practice++; if (this.friendly) stats.friendly++;
       for (const p of this.players) { sendTo(p, { t: 'dm', m: this.id, n: this.n, ms: this.ms, startIn: cfg.startMs, practice: this.practice ? 1 : 0, friendly: this.friendly ? 1 : 0, you: pub(p), opp: pub(this.opp(p)) }); }
       this.timer = tm(cfg.startMs, () => this.ask(0));
-      log('duel_start', { match: this.id, practice: this.practice, a: this.players[0].userId, b: this.players[1].userId });
+      log('duel_start', { match: this.id, practice: this.practice, a: this.players[0].userId, b: this.players[1].userId, ...(this.players.some((p) => p.hidden) ? { backfill: true } : {}) });
     }
     ask(i) {
       if (this.done) return;
@@ -103,8 +130,10 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
       }
       this.timer = tm(this.ms + cfg.slackMs + 100, () => this.close(i));
     }
-    botPlan(p, i) {                                                    // a practice opponent: right about 6 times in 10, in 3 to 10 seconds
-      const ok = Math.random() < p.skill, t = clampN(3000 + randomInt(7000) - (ok ? 0 : 1000), 1500, this.ms - 1500);
+    botPlan(p, i) {
+      let ok, t;
+      if (p.bs) ({ ok, ms: t } = botAnswer(p.bs, this.ms, p.matchAcc));  // the backfill opponent: plays at the level of the human it was matched with (see botSkill)
+      else { ok = Math.random() < p.skill; t = clampN(3000 + randomInt(7000) - (ok ? 0 : 1000), 1500, this.ms - 1500); }   // the practice bot: right about 6 times in 10, in 3 to 10 seconds
       tm(t, () => { if (this.i === i && this.status === 'asking' && !p.cur) this.record(p, i, null, ok, t); });
     }
     /* a human tapped option k of question i */
@@ -165,12 +194,19 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
       let r = null;
       if (this.practice) r = { ok: true, practice: true, rewards: [], rated: false, status: 'practice' };
       else if (this.friendly) r = { ok: true, practice: true, rewards: [], rated: false, status: 'friendly' };           // a friendly duel in a private room: nothing is paid or rated (two friends could farm each other)
+      const hid = this.players.find((p) => p.hidden), hum = hid ? humans[0] : null;       // hid = the backfill opponent of this duel, if it has one
       let rmOn = false;
-      if (!this.practice && humans.length === 2 && !rematch.has(this.id)) { rmOn = true; const rm = { id: this.id, ids: humans.map((p) => p.userId), names: Object.fromEntries(humans.map((p) => [p.userId, p.name])), req: new Set(), friendly: this.friendly, qn: this.n, ms: this.ms }; rm.timer = tm(cfg.rematchMs, () => dropRematch(rm, 'timeout')); rematch.set(this.id, rm); }
+      if (!this.practice && !this.friendly && hid && !rematch.has(this.id)) {                // a rematch can be asked of the backfill opponent too: it answers like a player would (see botRematch)
+        rmOn = true; const rm = { id: this.id, ids: [hum.userId], names: { [hum.userId]: hid.name }, req: new Set(), friendly: false, qn: this.n, ms: this.ms, bot: { userId: hid.userId, name: hid.name, level: hid.level, rating: hid.rating } };
+        rm.timer = tm(cfg.rematchMs, () => dropRematch(rm, 'timeout')); rematch.set(this.id, rm);
+      } else if (!this.practice && humans.length === 2 && !rematch.has(this.id)) { rmOn = true; const rm = { id: this.id, ids: humans.map((p) => p.userId), names: Object.fromEntries(humans.map((p) => [p.userId, p.name])), req: new Set(), friendly: this.friendly, qn: this.n, ms: this.ms }; rm.timer = tm(cfg.rematchMs, () => dropRematch(rm, 'timeout')); rematch.set(this.id, rm); }
+      const meta = () => ({ questions: this.qs, started_at: new Date(this.startedAt).toISOString(), finished_at: new Date().toISOString(),
+        suspect: humans.filter((p) => p.answered >= 5 && p.correct >= 9 && p.effSum / p.answered < 1200).map((p) => p.userId) });
       for (let t = 0; t < 3 && !r; t++) {
         try {
-          const c = await supa.rpc('k54_svc_duel_commit', { p_match: this.id, p_meta: { questions: this.qs, started_at: new Date(this.startedAt).toISOString(), finished_at: new Date().toISOString(),
-            suspect: humans.filter((p) => p.answered >= 5 && p.correct >= 9 && p.effSum / p.answered < 1200).map((p) => p.userId) }, p_results: [row(a), row(b)] });
+          const c = hid
+            ? await supa.rpc('k54_svc_duel_commit_bot', { p_match: this.id, p_meta: meta(), p_result: row(hum), p_bot: { name: hid.name, level: hid.level, rating: hid.rating, seat: hid.seat, score: hid.score, correct: hid.correct, answered: hid.answered, avg_ms: hid.answered ? Math.round(hid.effSum / hid.answered) : null } })
+            : await supa.rpc('k54_svc_duel_commit', { p_match: this.id, p_meta: meta(), p_results: [row(a), row(b)] });
           if (c?.ok) r = c; else throw new Error(c?.error || 'commit_failed');
         } catch (e) { stats.commitFailures++; log('duel_commit_error', { match: this.id, err: String(e.message || e) }); await new Promise((res) => setTimeout(res, 400 * (t + 1))); }
       }
@@ -221,7 +257,18 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
   function qStatus(uid) {
     const w = queue.get(uid); if (!w) return;
     const waited = Date.now() - w.since;
-    out(w.s.conn, { t: 'dl', st: waited >= cfg.botOfferMs ? 'offer' : 'queue', waited, size: queue.size });
+    out(w.s.conn, { t: 'dl', st: waited >= cfg.botOfferMs && !cfg.botBackfill ? 'offer' : 'queue', waited, size: queue.size });      // with the backfill on there is no "practise against a bot" offer: the opponent just turns up
+  }
+  /* Nobody to pair with after botAutoMs: the player gets a computer opponent that is sent like any other player (see pub) and the duel counts like a normal one
+     (committed by k54_svc_duel_commit_bot). `same` = the opponent of the duel just finished (a rematch): same name, level and rating. */
+  function launchBackfill(w, same = null) {
+    const uid = w.s.user.id, e = w.e; queue.delete(uid);
+    const qn = clampN(e.questions | 0 || cfg.questions, 3, 20), ms = clampN(e.answer_ms | 0 || cfg.answerMs, cfg.minAnswerMs, cfg.maxAnswerMs);
+    const me = mkPlayer(w.s, e), bs = botSkill(e.level, ms, cfg);
+    const bot = { userId: same?.userId || randomUUID(), name: same?.name || botName(), level: same?.level ?? clampN(((e.level | 0) || 1) + randomInt(-2, 3), 1, 99), rating: same?.rating ?? clampN(e.rating + randomInt(-60, 61), 100, 3000),
+      conn: null, bot: true, hidden: true, bs, matchAcc: clampN(bs.acc + (Math.random() - 0.5) * 0.12, 0.3, 0.97) };
+    const mt = new Match(me, bot, qn, ms, false);
+    matches.set(mt.id, mt); userMatch.set(uid, mt); stats.backfilled++; begin(mt); return mt;
   }
   function pairNow() {
     const now = Date.now(), list = [...queue.values()].sort((x, y) => x.since - y.since);
@@ -253,6 +300,7 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
       pairNow();
       const now = Date.now();
       for (const [uid, w] of queue) {
+        if (cfg.botBackfill && now >= w.botAt) { launchBackfill(w); continue; }
         if (now - w.since > cfg.waitMaxMs) { out(w.s.conn, { t: 'err', code: 'no_opponents' }); queue.delete(uid); out(w.s.conn, { t: 'dl', st: 'idle', waited: 0, size: queue.size }); continue; }
         if ((now - w.since) % 5000 < cfg.tickMs || (!w.offered && now - w.since >= cfg.botOfferMs)) { if (now - w.since >= cfg.botOfferMs) w.offered = true; qStatus(uid); }
       }
@@ -274,6 +322,27 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
   }
   const newCode = () => { for (let i = 0; i < 50; i++) { let c = ''; for (let k = 0; k < 5; k++) c += CODE_CHARS[randomInt(CODE_CHARS.length)]; if (!privRooms.has(c)) return c; } return null; };
   const pickOf = (v, list, dflt) => (list.includes(+v) ? +v : dflt);
+  /* the player asks the backfill opponent for a rematch: it answers the way a player would - "waiting" for a few seconds, then usually yes (a new duel against the same name), sometimes it has gone */
+  function botRematch(s, rm) {
+    const uid = s.user.id; if (rm.req.has(uid)) return;
+    rm.req.add(uid); out(s.conn, { t: 'drw', m: rm.id });
+    const [lo, hi] = cfg.botRematchMs, no = Math.random() < cfg.botRematchDeclineP;
+    tm(lo + randomInt(Math.max(1, hi - lo)), async () => {
+      if (!rematch.has(rm.id)) return;
+      const x = ctx.sess?.(uid) || s;
+      if (no || !x || x.conn.closed || busy(uid) || ctx.inRace?.(uid) || x.dbusy) return dropRematch(rm, 'left');
+      x.dbusy = true;
+      try {
+        const e = await supa.rpc('k54_svc_duel_entry', { p_user: uid });
+        if (!rematch.has(rm.id)) return;
+        if (!e?.ok) { dropRematch(rm, 'left'); return x.err(e?.error || 'not_allowed'); }
+        if (busy(uid) || ctx.inRace?.(uid) || x.conn.closed) return dropRematch(rm, 'left');
+        rematch.delete(rm.id); clearTimeout(rm.timer); stats.rematches++;
+        launchBackfill({ s: x, e }, rm.bot);
+      } catch (err) { log('duel_rematch_error', { match: rm.id, err: String(err.message || err) }); dropRematch(rm, 'left'); }
+      finally { x.dbusy = false; }
+    });
+  }
   /* the two players of a finished duel both asked for a rematch (or a friend joined a private room): a new match, same kind (friendly stays friendly) */
   function startPair(sa, ea, sb, eb, friendly, qn, ms) {
     const pa = mkPlayer(sa, ea), pb = mkPlayer(sb, eb), m = new Match(pa, pb, qn, ms, false, friendly);
@@ -294,7 +363,7 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
           const e = await supa.rpc('k54_svc_duel_entry', { p_user: uid });
           if (!e?.ok) return s.err(e?.error || 'not_allowed');
           if (userMatch.has(uid) || queue.has(uid) || privByUser.has(uid) || ctx.inRace?.(uid)) return s.err('already_in_room');
-          queue.set(uid, { s, e, since: Date.now(), offered: false }); stats.queued++;
+          queue.set(uid, { s, e, since: Date.now(), offered: false, botAt: Date.now() + cfg.botAutoMs + randomInt(Math.max(1, cfg.botJitterMs + 1)) }); stats.queued++;
           qStatus(uid); pairNow(); ensureTick();
         } finally { s.dbusy = false; }
         return;
@@ -354,6 +423,7 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
         if (!rm || !rm.ids.includes(uid)) return s.err('rematch_gone');
         if (s.dbusy) return s.err('busy');
         if (busy(uid) || ctx.inRace?.(uid)) return s.err('already_in_room');
+        if (rm.bot) return botRematch(s, rm);
         const other = rm.ids.find((x) => x !== uid), os = ctx.sess?.(other);
         if (!os || os.conn.closed || busy(other) || ctx.inRace?.(other)) { dropRematch(rm, 'left'); return; }
         rm.req.add(uid);
@@ -416,7 +486,7 @@ export function createDuels(userCfg, supa, log = () => {}, ctx = {}) {
 
   return {
     handle, resume, onClose, busy, stats, cfg, debug: { matches, queue, userMatch },
-    snapshot() { return { duel_queue: queue.size, duel_matches: matches.size, duels: stats.matches, duels_finished: stats.finished, duel_forfeits: stats.forfeits, duel_practice: stats.practice, duel_friendly: stats.friendly, duel_rematches: stats.rematches, duel_rooms: privRooms.size }; },
+    snapshot() { return { duel_queue: queue.size, duel_matches: matches.size, duels: stats.matches, duels_finished: stats.finished, duel_forfeits: stats.forfeits, duel_practice: stats.practice, duel_backfilled: stats.backfilled, duel_friendly: stats.friendly, duel_rematches: stats.rematches, duel_rooms: privRooms.size }; },
     stop() { for (const t of timers) clearTimeout(t); timers.clear(); rematch.clear(); privRooms.clear(); privByUser.clear(); },
   };
 }
